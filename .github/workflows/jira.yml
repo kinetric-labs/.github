@@ -1,0 +1,28 @@
+# Mirrors this repository's GitHub issues onto the team Jira board (space KE).
+# The logic lives in the reusable workflow in kinetric-labs/.github; this file only wires the events.
+# Opening an issue creates a card, closing it moves the card to Done, reopening moves it back to To Do.
+# Cards are never created by hand in Jira.
+# Needs: repository secret JIRA_API_TOKEN (token of the team account).
+# Manual runs: count prints card and issue counts to the run log, backfill creates missing cards for open issues.
+name: Jira sync
+
+on:
+  issues:
+    types: [opened, edited, closed, reopened]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "count: check card counts, backfill: create missing cards for open issues"
+        type: choice
+        options: [count, backfill]
+        default: count
+
+jobs:
+  sync:
+    permissions:
+      issues: read
+    uses: ./.github/workflows/jira-sync.yml
+    with:
+      mode: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'event' }}
+    secrets:
+      JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
