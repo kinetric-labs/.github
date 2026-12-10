@@ -1,0 +1,280 @@
+# Reusable workflow: mirror GitHub issues and pull requests of the calling repository
+# onto a Jira space.
+#
+# Every run reconciles from the item's current state (read through the GitHub API),
+# not from the event payload, so reruns and out-of-order events converge instead of
+# reverting a card. A card is matched by the label gh-<repo>-<number>; issues and pull
+# requests share one number space per repository, so the label is unique.
+#
+# Columns
+#   pull request : draft -> In Progress, ready for review -> In Review, merged or closed -> Done
+#   issue        : open -> To Do, closed -> Done. A card someone moved forward by hand is
+#                  left alone while the issue is open.
+#
+# Modes
+#   event    : one issue or pull request (issues, pull_request_target)
+#   backfill : every open issue and pull request of the repository, once
+#   count    : read-only check that prints card, issue and pull request counts to the run log
+#
+# Titles reach the shell only through env and jq, never through ${{ }} in run. The job
+# never checks out code, so pull_request_target runs nothing from the pull request.
+
+name: Jira sync (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        description: "event, backfill or count"
+        type: string
+        default: event
+      # Defaults are the team site and the team account that owns the token. The address
+      # is already public on the organization profile. They are inputs, not organization
+      # variables, because a GitHub Free organization does not share organization
+      # secrets or variables with private repositories.
+      jira_base_url:
+        type: string
+        default: https://kinetric.atlassian.net
+      jira_email:
+        description: "Account that owns the API token"
+        type: string
+        default: kinetric.labs@gmail.com
+      jira_project_key:
+        type: string
+        default: KE
+      # Status names come back in the token owner's language, so each input lists the
+      # names it may have, separated by |.
+      status_pr_draft:
+        description: "Status for a draft pull request"
+        type: string
+        default: In Progress|진행 중
+      status_pr_review:
+        description: "Status for a pull request that is ready for review"
+        type: string
+        default: In Review|검토 중
+    secrets:
+      JIRA_API_TOKEN:
+        required: true
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      issues: read
+      pull-requests: read
+    concurrency:
+      group: jira-sync-${{ github.repository }}-${{ github.event.issue.number || github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: false
+    steps:
+      - name: Sync to Jira
+        shell: bash
+        env:
+          MODE: ${{ inputs.mode }}
+          JIRA_BASE_URL: ${{ inputs.jira_base_url }}
+          JIRA_EMAIL: ${{ inputs.jira_email }}
+          JIRA_PROJECT_KEY: ${{ inputs.jira_project_key }}
+          STATUS_PR_DRAFT: ${{ inputs.status_pr_draft }}
+          STATUS_PR_REVIEW: ${{ inputs.status_pr_review }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          ITEM_NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+        run: |
+          set -euo pipefail
+          shopt -s inherit_errexit
+
+          fail() { echo "::error::$*" >&2; exit 1; }
+
+          [ -n "$JIRA_API_TOKEN" ] || fail "JIRA_API_TOKEN is empty: the secret is missing or named differently in this repository."
+          [ -n "$JIRA_BASE_URL" ] || fail "JIRA_BASE_URL is empty."
+          [ -n "$JIRA_EMAIL" ] || fail "JIRA_EMAIL is empty."
+          JIRA_BASE_URL="${JIRA_BASE_URL%/}"
+          REPO_LABEL="$(printf '%s' "$REPO_NAME" | tr '[:upper:]' '[:lower:]')"
+
+          AUTH_FILE="$RUNNER_TEMP/jira-auth"
+          b64="$(printf '%s:%s' "$JIRA_EMAIL" "$JIRA_API_TOKEN" | base64 -w0)"
+          echo "::add-mask::$b64"
+          printf 'Authorization: Basic %s\n' "$b64" > "$AUTH_FILE"
+
+          # jira METHOD PATH [JSON] : prints the response body, fails the step on any non-2xx.
+          jira() {
+            local method="$1" path="$2" body="${3:-}" out code
+            out="$(mktemp)"
+            local args=(-sS -o "$out" -w '%{http_code}' -X "$method" -H @"$AUTH_FILE" -H 'Accept: application/json')
+            if [ -n "$body" ]; then
+              args+=(-H 'Content-Type: application/json' --data "$body")
+            fi
+            code="$(curl "${args[@]}" "$JIRA_BASE_URL$path" || echo 000)"
+            if [ "${code:0:1}" != "2" ]; then
+              echo "::error::Jira $method $path returned HTTP $code" >&2
+              head -c 2000 "$out" >&2 || true
+              exit 1
+            fi
+            cat "$out"
+          }
+
+          # search JQL FIELDS_JSON : prints every matching card as one JSON array (follows pages).
+          search() {
+            local jql="$1" fields="$2" token="" page all="[]"
+            while :; do
+              page="$(jira POST /rest/api/3/search/jql "$(jq -nc --arg jql "$jql" --argjson f "$fields" --arg t "$token" \
+                '{jql: $jql, fields: $f, maxResults: 100} + (if $t == "" then {} else {nextPageToken: $t} end)')")"
+              all="$(jq -c --argjson p "$page" '. + $p.issues' <<<"$all")"
+              token="$(jq -r '.nextPageToken // empty' <<<"$page")"
+              [ -n "$token" ] && [ "$(jq -r '.isLast // false' <<<"$page")" != "true" ] || break
+            done
+            printf '%s\n' "$all"
+          }
+
+          find_cards() {
+            search "project = \"$JIRA_PROJECT_KEY\" AND labels = \"$1\" ORDER BY created ASC" '["summary","status"]' \
+              | jq -c '[.[] | {key, summary: .fields.summary, cat: .fields.status.statusCategory.key, status: .fields.status.name}]'
+          }
+
+          ITYPE=""
+          issuetype_id() {
+            if [ -z "$ITYPE" ]; then
+              ITYPE="$(jira GET "/rest/api/3/project/$JIRA_PROJECT_KEY" | jq -r '
+                [.issueTypes[] | select(.subtask == false and ((.hierarchyLevel // 0) == 0))]
+                | (map(select(.name == "Task" or .name == "작업")) + .) | .[0].id // empty')"
+              [ -n "$ITYPE" ] || fail "No standard work type found in space $JIRA_PROJECT_KEY."
+            fi
+            printf '%s' "$ITYPE"
+          }
+
+          # move_to KEY CATEGORY [NAMES] : CATEGORY is new, indeterminate or done. With NAMES (a|b),
+          # the transition into a status with one of those names is used; without a match it warns and falls
+          # back to any status of the category.
+          move_to() {
+            local key="$1" want="$2" name="${3:-}" ts tid=""
+            ts="$(jira GET "/rest/api/3/issue/$key/transitions")"
+            if [ -n "$name" ]; then
+              tid="$(jq -r --arg n "$name" '($n | ascii_downcase | split("|")) as $names
+                | [.transitions[] | select((.to.name | ascii_downcase) as $t | $names | index($t) != null)][0].id // empty' <<<"$ts")"
+              [ -n "$tid" ] || echo "::warning::$key has no transition into '$name' (available: $(jq -r '[.transitions[] | "\(.to.name)/\(.to.statusCategory.key)"] | join(", ")' <<<"$ts")); using another '$want' status."
+            fi
+            if [ -z "$tid" ]; then
+              tid="$(jq -r --arg w "$want" '
+                [.transitions[] | select(.to.statusCategory.key == $w)]
+                | (map(select((.to.name | test("backlog|백로그"; "i")) | not)) + .) | .[0].id // empty' <<<"$ts")"
+            fi
+            [ -n "$tid" ] || fail "$key has no transition into a '$want' status."
+            jira POST "/rest/api/3/issue/$key/transitions" "$(jq -nc --arg id "$tid" '{transition: {id: $id}}')" >/dev/null
+          }
+
+          # reconcile NUMBER WAIT : make the card match the issue or pull request as it is now.
+          # WAIT=yes retries the lookup for a few seconds before creating (search index lag).
+          reconcile() {
+            local number="$1" wait="$2" item kind title state draft url label summary cards n key cat status
+            local want_cat="" want_name="" did=()
+            item="$(gh api "repos/$REPO/issues/$number")"
+            kind="$(jq -r 'if .pull_request then "pr" else "issue" end' <<<"$item")"
+            title="$(jq -r .title <<<"$item")"
+            state="$(jq -r .state <<<"$item")"
+            draft="$(jq -r '.draft // false' <<<"$item")"
+            url="$(jq -r .html_url <<<"$item")"
+            label="gh-$REPO_LABEL-$number"
+            summary="$(jq -rn --arg r "$REPO_NAME" --arg n "$number" --arg t "$title" '"[\($r)#\($n)] \($t)" | .[0:255]')"
+
+            cards="$(find_cards "$label")"
+            if [ "$(jq length <<<"$cards")" = 0 ] && [ "$wait" = yes ]; then
+              for _ in 1 2 3; do
+                sleep 5
+                cards="$(find_cards "$label")"
+                [ "$(jq length <<<"$cards")" = 0 ] || break
+              done
+            fi
+            n="$(jq length <<<"$cards")"
+            if [ "$n" -gt 1 ]; then
+              echo "::warning::$label has $n cards: $(jq -r 'map(.key) | join(", ")' <<<"$cards"). Using the oldest."
+            fi
+
+            if [ "$n" = 0 ]; then
+              key="$(jira POST /rest/api/3/issue "$(jq -nc --arg p "$JIRA_PROJECT_KEY" --arg t "$(issuetype_id)" \
+                --arg s "$summary" --arg u "$url" --arg l1 "$label" --arg l2 "$REPO_LABEL" --arg l3 "gh-$kind" '
+                {fields: {project: {key: $p}, issuetype: {id: $t}, summary: $s, labels: [$l1, $l2, $l3],
+                  description: {type: "doc", version: 1, content: [{type: "paragraph", content: [
+                    {type: "text", text: $u, marks: [{type: "link", attrs: {href: $u}}]}]}]}}}')" | jq -r .key)"
+              cat="new"; status=""; did+=("created")
+            else
+              key="$(jq -r '.[0].key' <<<"$cards")"
+              cat="$(jq -r '.[0].cat' <<<"$cards")"
+              status="$(jq -r '.[0].status' <<<"$cards")"
+              if [ "$(jq -r '.[0].summary' <<<"$cards")" != "$summary" ]; then
+                jira PUT "/rest/api/3/issue/$key" "$(jq -nc --arg s "$summary" '{fields: {summary: $s}}')" >/dev/null
+                did+=("summary")
+              fi
+            fi
+
+            if [ "$state" = closed ]; then
+              [ "$cat" = done ] || want_cat=done
+            elif [ "$kind" = pr ]; then
+              if [ "$draft" = true ]; then want_name="$STATUS_PR_DRAFT"; else want_name="$STATUS_PR_REVIEW"; fi
+              if [ "$cat" != indeterminate ] || [ "$(jq -rn --arg s "$status" --arg n "$want_name" '($n | ascii_downcase | split("|")) | index($s | ascii_downcase) != null')" != true ]; then
+                want_cat=indeterminate
+              else
+                want_name=""
+              fi
+            elif [ "$cat" = done ]; then
+              want_cat=new
+            fi
+            if [ -n "$want_cat" ]; then
+              move_to "$key" "$want_cat" "$want_name"; did+=("to-${want_name:-$want_cat}")
+            fi
+            echo "SYNC $REPO#$number kind=$kind state=$state draft=$draft -> $key [${did[*]:-no-change}]"
+          }
+
+          case "$MODE" in
+            event)
+              [ -n "$ITEM_NUMBER" ] || fail "mode=event needs an issues or pull_request_target event."
+              wait=yes; [ "$EVENT_ACTION" = opened ] && wait=no
+              echo "event=$EVENT_NAME.$EVENT_ACTION item=#$ITEM_NUMBER at $(date -u +%FT%TZ)"
+              reconcile "$ITEM_NUMBER" "$wait"
+              ;;
+            backfill)
+              gh api --paginate "repos/$REPO/issues?state=open&per_page=100" --jq '.[].number' \
+                | while read -r num; do reconcile "$num" no; done
+              ;;
+            count)
+              me="$(jira GET /rest/api/3/myself | jq -r .accountId)"
+              cards="$(search "project = \"$JIRA_PROJECT_KEY\" ORDER BY created ASC" '["summary","status","labels","creator"]')"
+              items="$(gh api --paginate "repos/$REPO/issues?state=all&per_page=100" \
+                --jq '.[] | {number, state, kind: (if .pull_request then "pr" else "issue" end), draft: (.draft // false)}' | jq -sc .)"
+              jq -r --arg repo "$REPO_LABEL" --arg me "$me" --arg sd "$STATUS_PR_DRAFT" --arg sr "$STATUS_PR_REVIEW" --argjson items "$items" '
+                def lab($n): "gh-\($repo)-\($n)";
+                def named($names): . as $s | ($names | ascii_downcase | split("|")) | index($s) != null;
+                (map({key, cat: .fields.status.statusCategory.key, status: (.fields.status.name | ascii_downcase),
+                      labels: (.fields.labels // []), creator: (.fields.creator.accountId // "")})) as $all
+                | ($all | map(select(.labels | index($repo)))) as $mine
+                | ($mine | map(.labels[] | select(test("^gh-.*-[0-9]+$"))) | group_by(.) | map(select(length > 1) | .[0])) as $dups
+                | ($items | map(. as $i | . + {card: ([$mine[] | select(.labels | index(lab($i.number)))][0])})) as $pairs
+                | ($items | map(select(.state == "open")) | length) as $open
+                | ($mine | map(select(.cat != "done")) | length) as $notdone
+                | ($pairs | map(select(.card == null) | .number)) as $missing
+                | ($pairs | map(select(.card != null and ((.state == "closed") != (.card.cat == "done"))) | .number)) as $mismatch
+                | ($pairs | map(select(.card != null and .kind == "pr" and .state == "open"
+                      and (. as $i | .card.status | named(if $i.draft then $sd else $sr end) | not)) | .number)) as $prcol
+                | [ "COUNT space_cards=\($all | length)",
+                    "COUNT space_cards_not_by_sync_account=\($all | map(select(.creator != $me)) | length)",
+                    "COUNT repo_cards=\($mine | length)",
+                    "COUNT repo_cards_todo=\($mine | map(select(.cat == "new")) | length)",
+                    "COUNT repo_cards_in_progress=\($mine | map(select(.status | named($sd))) | length)",
+                    "COUNT repo_cards_in_review=\($mine | map(select(.status | named($sr))) | length)",
+                    "COUNT repo_cards_done=\($mine | map(select(.cat == "done")) | length)",
+                    "COUNT repo_issues=\($items | map(select(.kind == "issue")) | length) open=\($items | map(select(.kind == "issue" and .state == "open")) | length)",
+                    "COUNT repo_prs=\($items | map(select(.kind == "pr")) | length) open=\($items | map(select(.kind == "pr" and .state == "open")) | length)",
+                    "COUNT open_items_minus_unfinished_cards=\($open - $notdone)",
+                    "COUNT duplicate_labels=\($dups | length) \($dups | join(","))",
+                    "COUNT items_without_card=\($missing | length) \($missing | map(tostring) | join(","))",
+                    "COUNT state_mismatch=\($mismatch | length) \($mismatch | map(tostring) | join(","))",
+                    "COUNT pr_column_mismatch=\($prcol | length) \($prcol | map(tostring) | join(","))" ] | .[]
+              ' <<<"$cards" | tee -a "$GITHUB_STEP_SUMMARY"
+              ;;
+            *)
+              fail "Unknown mode '$MODE'."
+              ;;
+          esac
