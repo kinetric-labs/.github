@@ -2,7 +2,9 @@
 # The logic lives in the reusable workflow in kinetric-labs/.github; this file only wires the events.
 # Pull requests: draft -> In Progress, ready for review -> In Review, merged or closed -> Done.
 # Issues: open -> To Do, closed -> Done. Cards are never created by hand in Jira.
-# pull_request_target is safe here because the job never checks out pull request code.
+# This repository is public, and GitHub blocks pull_request_target on public repositories by default,
+# so it uses pull_request. Pull requests from forks get no secret and no card (run backfill by hand).
+# The job never checks out pull request code.
 # Needs: repository secret JIRA_API_TOKEN (token of the team account).
 # Manual runs: count prints card, issue and pull request counts to the run log, backfill creates missing cards for open items.
 name: Jira sync
@@ -10,7 +12,7 @@ name: Jira sync
 on:
   issues:
     types: [opened, edited, closed, reopened]
-  pull_request_target:
+  pull_request:
     types: [opened, edited, reopened, closed, ready_for_review, converted_to_draft]
   workflow_dispatch:
     inputs:
